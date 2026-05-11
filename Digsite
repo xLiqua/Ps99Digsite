@@ -1,0 +1,657 @@
+local Library = loadstring(game:HttpGet("https://raw.githubusercontent.com/xLiqua/CustomUI/refs/heads/main/CustomUI.lua"))()
+local CustomUI = Library()
+
+local parent = gethui and gethui() or game:GetService("CoreGui")
+local old = parent:FindFirstChild("PeanutCustomUI")
+if old then old:Destroy() end
+
+local Window = CustomUI.CreateWindow({
+    Name = "Digsite"
+})
+
+Window:SetTheme("Crimson")
+
+local Tab = Window:CreateTab("Main")
+
+local StatusLabel = Tab:CreateLabel("Loading...")
+local StatusTextObject
+
+task.spawn(function()
+    task.wait(0.5)
+
+    local gui = parent:FindFirstChild("PeanutCustomUI")
+    if gui then
+        for _, v in ipairs(gui:GetDescendants()) do
+            if v:IsA("TextLabel") and v.Text == "Loading..." then
+                StatusTextObject = v
+                v.RichText = true
+                v.TextWrapped = true
+                v.TextYAlignment = Enum.TextYAlignment.Top
+                v.TextXAlignment = Enum.TextXAlignment.Left
+                v.TextSize = 13
+
+                local card = v.Parent
+                if card and card:IsA("Frame") then
+                    card.Size = UDim2.new(1, -12, 0, 245)
+                end
+
+                break
+            end
+        end
+    end
+end)
+
+local Settings = {
+    DigsiteType = "Advanced Digsite",
+    AutoDig = true,
+    AutoDigMode = "Chest Seeker",
+    MagicCollector = false
+}
+
+local Players = game:GetService("Players")
+local plr = Players.LocalPlayer
+
+local MagicColor = Color3.fromRGB(98, 37, 209)
+local UnbreakableColor = Color3.fromRGB(17, 17, 17)
+
+local TeleportOffset = Vector3.new(0, 5, 0)
+local TeleportDistance = 8
+
+local TunnelBlockDepth = 75
+local currentTunnelBlocks = 0
+
+local digInstance
+local char
+local hrp
+
+local currentMiningText = "Idle"
+local currentMagicText = "Idle"
+
+local lastStatusText = ""
+local cachedBucketCount = 0
+
+local function getChar()
+    char = plr.Character or plr.CharacterAdded:Wait()
+    hrp = char:WaitForChild("HumanoidRootPart")
+end
+
+getChar()
+
+plr.CharacterAdded:Connect(function()
+    getChar()
+end)
+
+task.spawn(function()
+    while task.wait(1) do
+        local ok, result = pcall(function()
+            local MiscItem = require(game.ReplicatedStorage.Library.Items.MiscItem)
+            return MiscItem("Bucket"):CountAny(plr)
+        end)
+
+        cachedBucketCount = ok and result or 0
+    end
+end)
+
+local function getBucketCount()
+    return cachedBucketCount
+end
+
+local function safeStatusSet(text)
+    if text == lastStatusText then return end
+    if not StatusTextObject then return end
+
+    lastStatusText = text
+
+    task.defer(function()
+        if StatusTextObject and StatusTextObject.Parent then
+            StatusTextObject.Text = text
+        end
+    end)
+end
+
+local function setStatus()
+    local autoStatus = Settings.AutoDig
+        and '<font color="#57FF89">● ONLINE</font>'
+        or '<font color="#FF5A5A">● OFFLINE</font>'
+
+    local magicStatus = Settings.MagicCollector
+        and '<font color="#B26BFF">● ACTIVE</font>'
+        or '<font color="#FF5A5A">● OFFLINE</font>'
+
+    safeStatusSet(
+        '<font color="#FF4D4D">⛏</font>  <b>DIGSITE CORE</b>\n' ..
+        '<font color="#7A1A1A">━━━━━━━━━━━━━━━━━━━━</font>\n\n' ..
+
+        '<font color="#FF7070"><b>SITE</b></font>\n' ..
+        '  ' .. Settings.DigsiteType .. '\n\n' ..
+
+        '<font color="#FFB347"><b>AUTO DIG</b></font>  ' .. autoStatus .. '\n' ..
+        '  ' .. currentMiningText .. '\n\n' ..
+
+        '<font color="#7DB4FF"><b>DIG MODE</b></font>\n' ..
+        '  ' .. Settings.AutoDigMode .. '\n\n' ..
+
+        '<font color="#C77DFF"><b>MAGIC COLLECTOR</b></font>  ' .. magicStatus .. '\n' ..
+        '  ' .. currentMagicText .. '\n\n' ..
+
+        '<font color="#FFE066"><b>BUCKETS</b></font>\n' ..
+        '  ' .. tostring(getBucketCount())
+    )
+end
+
+local function smartTP(cf)
+    if not hrp then return end
+
+    if (hrp.Position - cf.Position).Magnitude > TeleportDistance then
+        hrp.CFrame = cf
+        task.wait(0.15)
+    end
+end
+
+local function getDigsiteName()
+    return Settings.DigsiteType == "Digsite" and "Digsite" or "AdvancedDigsite"
+end
+
+local function getActiveDigsite()
+    return workspace.__THINGS.__INSTANCE_CONTAINER.Active:FindFirstChild(getDigsiteName())
+end
+
+local function isInSelectedDigsite()
+    return getActiveDigsite() ~= nil
+end
+
+local function enterSelectedDigsite()
+    local name = getDigsiteName()
+    local instance = workspace.__THINGS.Instances:FindFirstChild(name)
+    if not instance then return end
+
+    local teleports = instance:FindFirstChild("Teleports")
+    local enterPart = teleports and teleports:FindFirstChild("Enter")
+
+    if enterPart and firetouchinterest and hrp then
+        firetouchinterest(hrp, enterPart, 0)
+        task.wait(0.1)
+        firetouchinterest(hrp, enterPart, 1)
+    end
+end
+
+local function leaveSelectedDigsite()
+    local name = getDigsiteName()
+    local instance = workspace.__THINGS.Instances:FindFirstChild(name)
+    if not instance then return end
+
+    local teleports = instance:FindFirstChild("Teleports")
+    local leavePart = teleports and teleports:FindFirstChild("Leave")
+
+    if leavePart and firetouchinterest and hrp then
+        currentMiningText = "No blocks found, resetting..."
+        setStatus()
+
+        firetouchinterest(hrp, leavePart, 0)
+        task.wait(0.1)
+        firetouchinterest(hrp, leavePart, 1)
+
+        digInstance = nil
+        currentTunnelBlocks = 0
+
+        task.wait(1)
+    end
+end
+
+local function refreshDigInstance()
+    local wanted = getDigsiteName()
+
+    if digInstance and rawget(digInstance, "instanceID") == wanted then
+        return digInstance
+    end
+
+    digInstance = nil
+
+    for _, v in ipairs(getgc(true)) do
+        if type(v) == "table"
+            and rawget(v, "instanceID") == wanted
+            and rawget(v, "FireCustom") then
+
+            digInstance = v
+            break
+        end
+    end
+
+    return digInstance
+end
+
+local function getPaths()
+    local digsite = getActiveDigsite()
+    if not digsite then return end
+
+    local important = digsite:FindFirstChild("Important")
+    if not important then return end
+
+    return digsite,
+        important,
+        important:FindFirstChild("ActiveBlocks"),
+        important:FindFirstChild("ActiveChests")
+end
+
+local function getPos(obj)
+    return obj:IsA("Model") and obj:GetPivot().Position or obj.Position
+end
+
+local function isMagic(block)
+    return block:IsA("BasePart") and block.Color == MagicColor
+end
+
+local function isUnbreakable(block)
+    return block:IsA("BasePart") and block.Color == UnbreakableColor
+end
+
+local function hasBucket()
+    return getBucketCount() >= 1
+end
+
+local function doChests(returnCFrame)
+    local inst = refreshDigInstance()
+    local _, _, _, activeChests = getPaths()
+
+    if not inst or not activeChests then return end
+
+    for _, chest in ipairs(activeChests:GetChildren()) do
+        if chest and chest.Parent then
+            local coord = chest:GetAttribute("Coord")
+
+            if coord then
+                smartTP(CFrame.new(getPos(chest) + TeleportOffset))
+
+                currentMiningText = "Opening Chest @ " .. tostring(coord)
+                setStatus()
+
+                inst:FireCustom("DigChest", coord)
+
+                task.wait(0.25)
+            end
+        end
+    end
+
+    if returnCFrame then
+        smartTP(returnCFrame)
+    end
+end
+
+local function closestBelowNormalBlock()
+    local _, _, activeBlocks = getPaths()
+    if not activeBlocks then return end
+
+    local bestBlock
+    local bestScore = math.huge
+    local hp = hrp.Position
+
+    for _, block in ipairs(activeBlocks:GetChildren()) do
+        if block:IsA("BasePart")
+            and not isMagic(block)
+            and not isUnbreakable(block) then
+
+            local pos = block.Position
+
+            if pos.Y < hp.Y then
+                local xzDist = (Vector3.new(pos.X, 0, pos.Z) - Vector3.new(hp.X, 0, hp.Z)).Magnitude
+                local yDist = math.abs(hp.Y - pos.Y)
+                local score = xzDist * 8 + yDist
+
+                if score < bestScore then
+                    bestScore = score
+                    bestBlock = block
+                end
+            end
+        end
+    end
+
+    return bestBlock
+end
+
+local function getSortedBlocks(mode)
+    local _, _, activeBlocks = getPaths()
+    if not activeBlocks then return {} end
+
+    local blocks = {}
+    local bucketAvailable = hasBucket()
+
+    for _, block in ipairs(activeBlocks:GetChildren()) do
+        if block:IsA("BasePart") and not isUnbreakable(block) then
+            local magic = isMagic(block)
+
+            if magic and not bucketAvailable then
+                continue
+            end
+
+            if mode == "magic" and magic then
+                table.insert(blocks, block)
+            elseif mode == "normal" and not magic then
+                table.insert(blocks, block)
+            end
+        end
+    end
+
+    table.sort(blocks, function(a, b)
+        return a.Position.Y > b.Position.Y
+    end)
+
+    return blocks
+end
+
+local function getTopRandomNormalBlock()
+    local blocks = getSortedBlocks("normal")
+    if #blocks == 0 then return nil end
+
+    local topY = blocks[1].Position.Y
+    local topBlocks = {}
+
+    for _, block in ipairs(blocks) do
+        if math.abs(block.Position.Y - topY) <= 2 then
+            table.insert(topBlocks, block)
+        end
+    end
+
+    if #topBlocks > 0 then
+        return topBlocks[math.random(1, #topBlocks)]
+    end
+
+    return blocks[math.random(1, #blocks)]
+end
+
+local function closestBelowTunnelBlock()
+    local _, _, activeBlocks = getPaths()
+    if not activeBlocks then return nil end
+
+    local hp = hrp.Position
+    local bestBlock
+    local bestScore = math.huge
+
+    for _, block in ipairs(activeBlocks:GetChildren()) do
+        if block:IsA("BasePart")
+            and not isMagic(block)
+            and not isUnbreakable(block)
+            and block.Position.Y < hp.Y then
+
+            local pos = block.Position
+            local xzDist = (Vector3.new(pos.X, 0, pos.Z) - Vector3.new(hp.X, 0, hp.Z)).Magnitude
+            local yDist = math.abs(hp.Y - pos.Y)
+            local score = xzDist * 10 + yDist
+
+            if score < bestScore then
+                bestScore = score
+                bestBlock = block
+            end
+        end
+    end
+
+    return bestBlock
+end
+
+local function getChestSeekerBlocks()
+    local blocks = getSortedBlocks("normal")
+    local chosen = {}
+    local usedGrid = {}
+
+    local xs = {}
+    local zs = {}
+
+    for _, block in ipairs(blocks) do
+        xs[math.floor(block.Position.X + 0.5)] = true
+        zs[math.floor(block.Position.Z + 0.5)] = true
+    end
+
+    local sortedX = {}
+    local sortedZ = {}
+
+    for x in pairs(xs) do table.insert(sortedX, x) end
+    for z in pairs(zs) do table.insert(sortedZ, z) end
+
+    table.sort(sortedX)
+    table.sort(sortedZ)
+
+    local xIndex = {}
+    local zIndex = {}
+
+    for i, x in ipairs(sortedX) do xIndex[x] = i end
+    for i, z in ipairs(sortedZ) do zIndex[z] = i end
+
+    for _, block in ipairs(blocks) do
+        local x = math.floor(block.Position.X + 0.5)
+        local z = math.floor(block.Position.Z + 0.5)
+
+        local gx = xIndex[x]
+        local gz = zIndex[z]
+
+        if gx and gz then
+            -- mines every 3rd grid slot, meaning 2 blocks gap between holes
+            if ((gx - 1) % 3 == 0) and ((gz - 1) % 3 == 0) then
+                local key = gx .. "," .. gz
+
+                if not usedGrid[key] then
+                    usedGrid[key] = true
+                    table.insert(chosen, block)
+                end
+            end
+        end
+    end
+
+    table.sort(chosen, function(a, b)
+        return a.Position.Y > b.Position.Y
+    end)
+
+    return chosen
+end
+
+local function digBlock(block, allowChests)
+    local inst = refreshDigInstance()
+
+    if not inst then return false end
+    if not block or not block.Parent then return false end
+    if isUnbreakable(block) then return false end
+    if isMagic(block) and not hasBucket() then return false end
+
+    local coord = block:GetAttribute("Coord")
+    if not coord then return false end
+
+    if isMagic(block) then
+        currentMagicText = "Collecting @ " .. tostring(coord)
+    else
+        currentMiningText = "Mining @ " .. tostring(coord)
+    end
+
+    setStatus()
+
+    local cf = CFrame.new(getPos(block) + TeleportOffset)
+    smartTP(cf)
+
+    repeat
+        if allowChests then
+            doChests(cf)
+        end
+
+        if block and block.Parent and not isUnbreakable(block) then
+            if isMagic(block) and not hasBucket() then
+                currentMagicText = "Out of Buckets"
+                setStatus()
+                break
+            end
+
+            inst:FireCustom("DigBlock", coord)
+        else
+            break
+        end
+
+        task.wait(0.05)
+    until not block.Parent
+
+    return not block.Parent
+end
+
+Tab:CreateDropdown({
+    Name = "Digsite",
+    Options = {"Digsite", "Advanced Digsite"},
+    CurrentOption = "Advanced Digsite",
+
+    Callback = function(v)
+        Settings.DigsiteType = v
+        digInstance = nil
+        currentTunnelBlocks = 0
+
+        setStatus()
+    end
+})
+
+Tab:CreateToggle({
+    Name = "Auto Dig",
+    CurrentValue = true,
+
+    Callback = function(v)
+        Settings.AutoDig = v
+
+        if v and not isInSelectedDigsite() then
+            enterSelectedDigsite()
+        end
+
+        setStatus()
+    end
+})
+
+Tab:CreateDropdown({
+    Name = "Auto Dig Mode",
+    Options = {"Random", "Below", "Tunneler", "Chest Seeker"},
+    CurrentOption = "Chest Seeker",
+
+    Callback = function(v)
+        Settings.AutoDigMode = v
+        currentTunnelBlocks = 0
+
+        setStatus()
+    end
+})
+
+Tab:CreateToggle({
+    Name = "Magic Collector",
+    CurrentValue = false,
+
+    Callback = function(v)
+        Settings.MagicCollector = v
+
+        if not v then
+            currentMagicText = "Idle"
+        end
+
+        setStatus()
+    end
+})
+
+Tab:CreateButton({
+    Name = "Enter Selected Digsite",
+
+    Callback = function()
+        enterSelectedDigsite()
+    end
+})
+
+task.spawn(function()
+    task.wait(1)
+    setStatus()
+end)
+
+task.spawn(function()
+    while task.wait(0.25) do
+        setStatus()
+
+        if Settings.AutoDig and not isInSelectedDigsite() then
+            currentMiningText = "Entering Digsite..."
+            setStatus()
+
+            enterSelectedDigsite()
+
+            task.wait(1)
+            continue
+        end
+
+        local _, _, activeBlocks = getPaths()
+
+		if activeBlocks and #activeBlocks:GetChildren() == 0 then
+			leaveSelectedDigsite()
+			task.wait(math.random(5, 10))
+			continue
+		end
+
+        if activeBlocks then
+            refreshDigInstance()
+
+            if Settings.AutoDig then
+                doChests()
+            end
+
+            if Settings.MagicCollector then
+                if hasBucket() then
+                    for _, magic in ipairs(getSortedBlocks("magic")) do
+                        if not Settings.MagicCollector or not hasBucket() then
+                            break
+                        end
+
+                        digBlock(magic, Settings.AutoDig)
+                    end
+                else
+                    currentMagicText = "Out of Buckets"
+                end
+            end
+
+            if Settings.AutoDig then
+                if Settings.AutoDigMode == "Below" then
+                    local block = closestBelowNormalBlock()
+
+                    if block then
+                        digBlock(block, true)
+                    else
+                        currentMiningText = "Searching..."
+                    end
+
+                elseif Settings.AutoDigMode == "Tunneler" then
+                    if currentTunnelBlocks >= TunnelBlockDepth then
+                        local topBlock = getTopRandomNormalBlock()
+
+                        if topBlock then
+                            currentTunnelBlocks = 0
+
+                            if digBlock(topBlock, true) then
+                                currentTunnelBlocks += 1
+                            end
+                        end
+                    else
+                        local belowBlock = closestBelowTunnelBlock()
+
+                        if belowBlock then
+                            if digBlock(belowBlock, true) then
+                                currentTunnelBlocks += 1
+                            end
+                        else
+                            currentTunnelBlocks = TunnelBlockDepth
+                        end
+                    end
+
+                elseif Settings.AutoDigMode == "Chest Seeker" then
+                    for _, block in ipairs(getChestSeekerBlocks()) do
+                        if not Settings.AutoDig then
+                            break
+                        end
+
+                        digBlock(block, true)
+                    end
+
+                else
+                    for _, block in ipairs(getSortedBlocks("normal")) do
+                        if not Settings.AutoDig then
+                            break
+                        end
+
+                        digBlock(block, true)
+                    end
+                end
+            end
+        end
+    end
+end)
